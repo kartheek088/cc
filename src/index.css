@@ -1,0 +1,9 @@
+@tailwind base;@tailwind components;@tailwind utilities;
+body{@apply bg-navy text-snow;background-image:radial-gradient(circle at 20% 0,#741F3555,transparent 50%),radial-gradient(circle at 90% 100%,#174C3C66,transparent 50%)}
+.card{@apply rounded-2xl border border-white/10 bg-white/5 backdrop-blur p-5}
+.btn{@apply rounded-xl bg-red px-4 py-2 font-semibold shadow-[0_0_18px_#C6283D77] hover:brightness-110 disabled:opacity-50}
+.btn2{@apply rounded-xl border border-gold/60 text-gold px-4 py-2 font-semibold hover:bg-gold/10}
+.inp{@apply w-full rounded-xl bg-navy/70 border border-white/15 px-3 py-2 outline-none focus:border-gold}
+.flake{position:fixed;top:-10px;color:#fff;pointer-events:none;animation:fall linear infinite;z-index:0}
+@keyframes fall{to{transform:translateY(105vh)}}
+@media (prefers-reduced-motion:reduce){.flake{display:none}}
