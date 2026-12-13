@@ -5,6 +5,6 @@ export function Snow(){const [on,setOn]=useState(true);
  <button onClick={()=>setOn(!on)} className="fixed bottom-3 right-3 z-50 btn2 text-xs bg-navy">❄ {on?'Off':'On'}</button></>}
 export const Guard=({children,admin})=>{const {session,profile,loading}=useAuth();
  if(loading)return <p className="p-10 text-center">🎄 Loading…</p>;if(!session)return <Navigate to="/login"/>;
- if(admin&&(!profile||profile.role==='participant'))return <Navigate to="/dashboard"/>;return children};
+ if(admin&&(!profile||profile.role==='participant'||profile.status!=='approved'))return <Navigate to="/dashboard"/>;return children};
 export const Err=({e})=>e?<p className="text-red text-sm my-2">{e}</p>:null;
 export {Link};
