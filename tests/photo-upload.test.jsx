@@ -92,6 +92,20 @@ describe('Server-side binary image validator (validateImageBytes)', () => {
       width: 800,
       height: 600,
     });
+
+    // JPEG with consecutive 0xFF fill-byte padding before SOF0
+    const paddedJpeg = new Uint8Array(26);
+    paddedJpeg.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00], 0);
+    paddedJpeg.set([0xff, 0xff, 0xff, 0xc0, 0x00, 0x0b, 0x08], 8);
+    const dv = new DataView(paddedJpeg.buffer);
+    dv.setUint16(15, 480, false);
+    dv.setUint16(17, 640, false);
+    expect(validateImageBytes(paddedJpeg)).toMatchObject({
+      ok: true,
+      mimeType: 'image/jpeg',
+      width: 640,
+      height: 480,
+    });
   });
 
   it('rejects SVG, HTML, ZIP, and executable payloads even if renamed', () => {

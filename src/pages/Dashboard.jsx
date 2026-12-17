@@ -392,17 +392,17 @@ function Received() {
           signal: controller.signal,
           onProgress: (pct) => setUploadProgress((prev) => ({ ...prev, [id]: pct })),
         });
+        setPhotos((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
       }
 
       const result = await rpc('respond_dare', { p_id: id, p_action: action, p_text: text });
       if (result === 'expired') {
         setActionError('This dare has expired.');
       }
-      setPhotos((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
       refetch();
     } catch (err) {
       if (err?.name === 'AbortError') {

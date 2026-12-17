@@ -147,16 +147,7 @@ begin
         to authenticated
         using (
           bucket_id = 'dare-proofs'
-          and (
-            public.is_admin()
-            or (
-              (storage.foldername(name))[1] = auth.uid()::text
-              and exists (
-                select 1 from public.profiles me
-                where me.id = auth.uid() and me.status = 'approved'
-              )
-            )
-          )
+          and public.is_admin()
         )
     $pol$;
   end if;

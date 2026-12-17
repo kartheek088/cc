@@ -46,8 +46,12 @@ function parseJpegDimensions(bytes) {
       offset += 1;
       continue;
     }
-    const marker = bytes[offset + 1];
-    offset += 2;
+    while (offset < bytes.length && bytes[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset];
+    offset += 1;
 
     // Standalone markers without length
     if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
