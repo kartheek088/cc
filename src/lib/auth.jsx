@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { supabase } from './supabase';
 
 const AuthContext = createContext(null);
@@ -13,36 +13,55 @@ export function useAuth() {
 
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [profileLoading, setProfileLoading] = useState(false);
   const [isRecovery, setIsRecovery] = useState(() =>
     typeof window !== 'undefined' &&
     (window.location.hash.includes('type=recovery') ||
       window.location.search.includes('type=recovery'))
   );
+  const requestSeqRef = useRef(0);
 
-  const loadProfile = useCallback(async (nextSession) => {
-    if (!nextSession?.user?.id) {
+  const loadProfile = useCallback(async (userId) => {
+    const seq = ++requestSeqRef.current;
+
+    if (!userId) {
       setProfile(null);
       setProfileError('');
+      setProfileLoading(false);
       return;
     }
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('id,pid,full_name,email,phone,institution,department,year_of_study,wishlist,role,status,created_at')
-      .eq('id', nextSession.user.id)
-      .single();
+    setProfileLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select(
+          'id,pid,full_name,email,phone,institution,department,year_of_study,wishlist,role,status,created_at'
+        )
+        .eq('id', userId)
+        .single();
 
-    if (error) {
+      if (seq !== requestSeqRef.current) return;
+
+      if (error) {
+        setProfile(null);
+        setProfileError(error.message || 'Unable to load profile.');
+      } else {
+        setProfile(data);
+        setProfileError('');
+      }
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setProfile(null);
-      setProfileError(error.message || 'Unable to load profile.');
-      return;
+      setProfileError(err?.message || 'Unable to load profile.');
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setProfileLoading(false);
+      }
     }
-
-    setProfile(data);
-    setProfileError('');
   }, []);
 
   useEffect(() => {
@@ -50,46 +69,55 @@ export function AuthProvider({ children }) {
 
     supabase.auth
       .getSession()
-      .then(async ({ data, error }) => {
+      .then(({ data, error }) => {
         if (!active) return;
         if (error) {
           setSession(null);
-          setProfile(null);
           setProfileError(error.message);
-          setLoading(false);
-          return;
+        } else {
+          setSession(data.session ?? null);
         }
-        setSession(data.session);
-        await loadProfile(data.session);
-        if (active) setLoading(false);
+        setAuthReady(true);
       })
       .catch((err) => {
         if (!active) return;
-        setProfileError(err.message || 'Failed to restore session.');
-        setLoading(false);
+        setSession(null);
+        setProfileError(err?.message || 'Failed to restore session.');
+        setAuthReady(true);
       });
 
-    const { data: listener } = supabase.auth.onAuthStateChange(
-      async (event, nextSession) => {
-        if (!active || event === 'INITIAL_SESSION') return;
-        if (event === 'PASSWORD_RECOVERY') {
-          setIsRecovery(true);
-        } else if (event === 'SIGNED_OUT') {
-          setIsRecovery(false);
-        }
-        setSession(nextSession);
-        await loadProfile(nextSession);
-        if (active) setLoading(false);
+    // Keep onAuthStateChange strictly synchronous to avoid Supabase auth lock deadlocks.
+    const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active || event === 'INITIAL_SESSION') return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsRecovery(true);
+      } else if (event === 'SIGNED_OUT') {
+        setIsRecovery(false);
       }
-    );
+      setSession(nextSession ?? null);
+      setAuthReady(true);
+    });
 
     return () => {
       active = false;
       listener.subscription.unsubscribe();
     };
-  }, [loadProfile]);
+  }, []);
 
-  const refresh = useCallback(() => loadProfile(session), [loadProfile, session]);
+  const userId = session?.user?.id ?? null;
+
+  useEffect(() => {
+    if (!authReady) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) loadProfile(userId);
+    });
+    return () => {
+      active = false;
+    };
+  }, [authReady, userId, loadProfile]);
+
+  const refresh = useCallback(() => loadProfile(userId), [loadProfile, userId]);
 
   const logout = useCallback(async () => {
     setIsRecovery(false);
@@ -97,6 +125,8 @@ export function AuthProvider({ children }) {
   }, []);
 
   const clearRecovery = useCallback(() => setIsRecovery(false), []);
+
+  const loading = !authReady || (Boolean(userId) && profileLoading);
 
   return (
     <AuthContext.Provider

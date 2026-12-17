@@ -7,6 +7,24 @@ import pg from 'pg';
 const { Pool } = pg;
 const DB_URL = process.env.TEST_DB_URL || 'postgres://postgres:testpass@127.0.0.1:54329/postgres';
 
+function assertSafeTestDatabaseUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  const forbiddenPatterns = ['supabase.co', 'supabase.in', 'pooler', 'amazonaws.com', 'neon.tech', 'rds.'];
+  if (forbiddenPatterns.some((p) => host.includes(p))) {
+    throw new Error(`Refusing to run destructive DB tests against cloud/production host: ${host}`);
+  }
+  const allowedHosts = new Set(['localhost', '127.0.0.1', '::1']);
+  if (process.env.CI === 'true') {
+    allowedHosts.add('postgres');
+  }
+  if (!allowedHosts.has(host)) {
+    throw new Error(`Refusing to run DB tests against non-local host: ${host}`);
+  }
+}
+
+assertSafeTestDatabaseUrl(DB_URL);
+
 const pool = new Pool({ connectionString: DB_URL, max: 30 });
 
 async function asRole(role, userId, fn) {
@@ -50,6 +68,12 @@ function percentile(sorted, p) {
 }
 
 async function main() {
+  // Refuse to run if the database already has a public.profiles table (prevents running on non-ephemeral/prod DBs)
+  const { rows: [precheck] } = await pool.query(`SELECT to_regclass('public.profiles') IS NOT NULL AS has_profiles`);
+  if (precheck.has_profiles) {
+    throw new Error('Refusing to run: target database already contains public.profiles (ephemeral empty DB required).');
+  }
+
   console.log('1. Bootstrapping Supabase-compatible auth schema and roles...');
   await pool.query(`
     DO $$
@@ -75,16 +99,42 @@ async function main() {
     $$;
   `);
 
-  console.log('2. Applying migrations 001, 002, 003...');
+  console.log('2. Applying baseline migrations 001 & 002, seeding legacy data, and verifying upgrade to 003...');
   const root = process.cwd();
-  for (const file of [
-    'supabase/migrations/001_schema.sql',
-    'supabase/migrations/002_grants.sql',
-    'supabase/migrations/003_security_and_hardening.sql',
-  ]) {
-    const sql = fs.readFileSync(path.join(root, file), 'utf8');
-    await pool.query(sql);
+  for (const file of ['supabase/migrations/001_schema.sql', 'supabase/migrations/002_grants.sql']) {
+    await pool.query(fs.readFileSync(path.join(root, file), 'utf8'));
   }
+
+  // Seed legacy pre-003 data to verify non-destructive upgrade path
+  const { rows: legacyUsers } = await pool.query(`
+    INSERT INTO auth.users (email, raw_user_meta_data) VALUES
+      ('legacy_admin@cc.test', '{"full_name":"Legacy Admin"}'),
+      ('legacy_a@cc.test', '{"full_name":"Legacy A","institution":"Club 1"}'),
+      ('legacy_b@cc.test', '{"full_name":"Legacy B","institution":"Club 2"}')
+    RETURNING id, email;
+  `);
+  const legacyByEmail = Object.fromEntries(legacyUsers.map((u) => [u.email, u.id]));
+  await pool.query(`UPDATE profiles SET role='super_admin', status='approved' WHERE id=$1`, [legacyByEmail['legacy_admin@cc.test']]);
+  await pool.query(`UPDATE profiles SET status='approved' WHERE id IN ($1, $2)`, [legacyByEmail['legacy_a@cc.test'], legacyByEmail['legacy_b@cc.test']]);
+  await pool.query(`INSERT INTO assignments (giver_id, receiver_id) VALUES ($1, $2), ($2, $1)`, [legacyByEmail['legacy_a@cc.test'], legacyByEmail['legacy_b@cc.test']]);
+  await pool.query(`INSERT INTO announcements (title, body) VALUES ('Legacy Announcement', 'Welcome!')`);
+
+  // Apply 003 migration on top of populated database
+  await pool.query(fs.readFileSync(path.join(root, 'supabase/migrations/003_security_and_hardening.sql'), 'utf8'));
+
+  // Verify legacy data survived 003 upgrade intact
+  const { rows: [legacyCounts] } = await pool.query(`
+    SELECT
+      (SELECT count(*)::int FROM profiles) AS profiles_cnt,
+      (SELECT count(*)::int FROM assignments) AS assign_cnt,
+      (SELECT count(*)::int FROM announcements) AS ann_cnt
+  `);
+  assert.equal(legacyCounts.profiles_cnt, 3);
+  assert.equal(legacyCounts.assign_cnt, 2);
+  assert.equal(legacyCounts.ann_cnt, 1);
+
+  // Clean legacy seed before isolated security/scale suite
+  await pool.query(`TRUNCATE dares, assignments, notifications, announcements, profiles, auth.users RESTART IDENTITY CASCADE`);
 
   console.log('3. Creating test users (super_admin, dare_moderator, participants)...');
   const { rows: users } = await pool.query(`
@@ -100,30 +150,24 @@ async function main() {
   `);
   const byEmail = Object.fromEntries(users.map((u) => [u.email, u.id]));
 
-  // Verify handle_new_user ignored role/status injection in metadata
   const p1Prof = await pool.query(`SELECT role, status FROM profiles WHERE id = $1`, [byEmail['p1@cc.test']]);
   assert.equal(p1Prof.rows[0].role, 'participant');
   assert.equal(p1Prof.rows[0].status, 'pending');
 
-  // Promote admin & dare_moderator properly (simulating SQL editor)
   await pool.query(`UPDATE profiles SET role='super_admin', status='approved' WHERE id=$1`, [byEmail['admin@cc.test']]);
   await pool.query(`UPDATE profiles SET role='dare_moderator', status='approved' WHERE id=$1`, [byEmail['mod@cc.test']]);
 
   console.log('4. Testing RLS, privileges, and vertical/horizontal escalation blocks...');
-  // Anon cannot call privileged RPCs
   await expectFail(asRole('anon', null, (c) => c.query(`SELECT public.generate_assignments()`)), /permission denied/);
   await expectFail(asRole('anon', null, (c) => c.query(`SELECT public.set_status($1, 'approved')`, [byEmail['p1@cc.test']])), /permission denied/);
   await expectFail(asRole('anon', null, (c) => c.query(`SELECT * FROM public.profiles`)), /permission denied/);
   await expectFail(asRole('anon', null, (c) => c.query(`SELECT * FROM public.assignments`)), /permission denied/);
 
-  // Authenticated cannot query assignments directly
   await expectFail(asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT * FROM public.assignments`)), /permission denied/);
 
-  // Non-admin cannot call set_status, generate_assignments, set_reveal
   await expectFail(asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT public.set_status($1, 'approved')`, [byEmail['p1@cc.test']])), /forbidden/);
   await expectFail(asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT public.set_reveal(true)`)), /forbidden/);
 
-  // Admin approves p1, p2, p3, p4 (then suspends p4)
   await asRole('authenticated', byEmail['admin@cc.test'], async (c) => {
     await c.query(`SELECT public.set_status($1, 'approved')`, [byEmail['p1@cc.test']]);
     await c.query(`SELECT public.set_status($1, 'approved')`, [byEmail['p2@cc.test']]);
@@ -131,19 +175,16 @@ async function main() {
     await c.query(`SELECT public.set_status($1, 'approved')`, [byEmail['p4@cc.test']]);
   });
 
-  // Participant cannot read other participants' profiles
   const p1ReadOthers = await asRole('authenticated', byEmail['p1@cc.test'], (c) =>
     c.query(`SELECT id FROM public.profiles WHERE id <> $1`, [byEmail['p1@cc.test']])
   );
   assert.equal(p1ReadOthers.rows.length, 0);
 
-  // Dare moderator CANNOT read participant PII from profiles
   const modReadProfiles = await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
     c.query(`SELECT id, email, phone FROM public.profiles WHERE id <> $1`, [byEmail['mod@cc.test']])
   );
   assert.equal(modReadProfiles.rows.length, 0);
 
-  // Participant cannot update role or status
   await expectFail(
     asRole('authenticated', byEmail['p1@cc.test'], (c) =>
       c.query(`UPDATE public.profiles SET role='super_admin' WHERE id=$1`, [byEmail['p1@cc.test']])
@@ -157,7 +198,6 @@ async function main() {
     /permission denied/
   );
 
-  // Notification tampering blocked (only `read` column updatable)
   await expectFail(
     asRole('authenticated', byEmail['p1@cc.test'], (c) =>
       c.query(`UPDATE public.notifications SET body='tampered' WHERE user_id=$1`, [byEmail['p1@cc.test']])
@@ -177,11 +217,9 @@ async function main() {
   assert.equal(assignRejected.length, 2, 'Concurrent duplicate generate_assignments must fail');
   assert.equal(assignSuccess[0].value.rows[0].n, 4);
 
-  // Verify no self-assignments
   const selfAssigns = await pool.query(`SELECT count(*)::int AS c FROM assignments WHERE giver_id = receiver_id`);
   assert.equal(selfAssigns.rows[0].c, 0);
 
-  // Suspend p4 and verify p4 is blocked from buddy/giver/dares/profile updates
   await asRole('authenticated', byEmail['admin@cc.test'], (c) =>
     c.query(`SELECT public.set_status($1, 'suspended')`, [byEmail['p4@cc.test']])
   );
@@ -193,11 +231,9 @@ async function main() {
   );
   assert.equal(p4Upd.rows.length, 0);
 
-  // Pending p5 is also blocked
   await expectFail(asRole('authenticated', byEmail['p5@cc.test'], (c) => c.query(`SELECT public.my_giver()`)), /Not approved/);
 
   console.log('6. Testing concurrent send_dare() rate limit enforcement...');
-  // Ensure p1's receiver is approved (if p1 got p4 who is suspended, re-test with whichever of p1,p2,p3 has an approved receiver)
   const { rows: activePairs } = await pool.query(`
     SELECT a.giver_id FROM assignments a
     JOIN profiles rp ON rp.id = a.receiver_id
@@ -221,7 +257,6 @@ async function main() {
   console.log('7. Testing dare moderation, invalid transitions, deadlines, and reveal...');
   const dareId = dareOk[0].value.rows[0].send_dare;
 
-  // Moderator cannot jump pending_approval -> completed
   await expectFail(
     asRole('authenticated', byEmail['mod@cc.test'], (c) =>
       c.query(`SELECT public.moderate_dare($1, 'completed', 'skip')`, [dareId])
@@ -229,19 +264,16 @@ async function main() {
     /Invalid dare or status transition/
   );
 
-  // Moderator approves -> delivered
   await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
     c.query(`SELECT public.moderate_dare($1, 'delivered', 'looks good')`, [dareId])
   );
 
-  // Moderation queue RPC works for dare_moderator without exposing email/phone
   const modQueue = await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
     c.query(`SELECT * FROM public.moderation_dares('delivered', 10, 0)`)
   );
   assert.equal(modQueue.rows.length, 1);
   assert.equal('email' in modQueue.rows[0], false);
 
-  // Receiver accepts dare, then force deadline into past to verify expiration enforcement
   const { rows: [dareRow] } = await pool.query(`SELECT receiver_id FROM dares WHERE id=$1`, [dareId]);
   await asRole('authenticated', dareRow.receiver_id, (c) =>
     c.query(`SELECT public.respond_dare($1, 'accept', '')`, [dareId])
@@ -254,14 +286,12 @@ async function main() {
   const { rows: [expiredRow] } = await pool.query(`SELECT status FROM dares WHERE id=$1`, [dareId]);
   assert.equal(expiredRow.status, 'expired', 'Expired dare status must persist in database');
 
-  // Reveal blocked before reveal_enabled=true, works after
   await expectFail(asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT public.my_giver()`)), /Reveal not open/);
   await asRole('authenticated', byEmail['admin@cc.test'], (c) => c.query(`SELECT public.set_reveal(true)`));
   const giverName = await asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT public.my_giver() AS g`));
   assert.ok(giverName.rows[0].g.length > 0);
 
   console.log('8. Running 700-participant scale & concurrency benchmark...');
-  // Reset assignments/dares for clean 700-participant benchmark
   await pool.query(`TRUNCATE dares, assignments, notifications RESTART IDENTITY CASCADE`);
   const bulkStart = performance.now();
   const { rows: bulkUsers } = await pool.query(`
@@ -280,9 +310,8 @@ async function main() {
     c.query(`SELECT public.generate_assignments() AS n`)
   );
   const genMs = performance.now() - genStart;
-  assert.equal(genRes.rows[0].n, 703); // 700 scale + p1, p2, p3
+  assert.equal(genRes.rows[0].n, 703);
 
-  // Paginated admin search benchmark
   const pageTimes = [];
   for (let p = 0; p < 10; p++) {
     const t0 = performance.now();
@@ -296,7 +325,6 @@ async function main() {
   }
   pageTimes.sort((a, b) => a - b);
 
-  // Concurrent my_buddy() + my_giver() burst across 100 participants
   const sampleIds = bulkUsers.slice(0, 100).map((u) => u.id);
   const readTimes = [];
   let readFailures = 0;
@@ -305,8 +333,10 @@ async function main() {
       const t0 = performance.now();
       try {
         await asRole('authenticated', uid, async (c) => {
-          await c.query(`SELECT * FROM public.my_buddy()`);
-          await c.query(`SELECT public.my_giver()`);
+          const b = await c.query(`SELECT * FROM public.my_buddy()`);
+          const g = await c.query(`SELECT public.my_giver()`);
+          assert.equal(b.rows.length, 1);
+          assert.ok(g.rows[0].my_giver.length > 0);
         });
       } catch {
         readFailures++;
@@ -317,7 +347,6 @@ async function main() {
   );
   readTimes.sort((a, b) => a - b);
 
-  // Concurrent send_dare() across 50 distinct participants
   const dareIds = bulkUsers.slice(0, 50).map((u) => u.id);
   const dareTimes = [];
   let dareFailures = 0;
@@ -337,13 +366,19 @@ async function main() {
   );
   dareTimes.sort((a, b) => a - b);
 
+  assert.equal(readFailures, 0, `Expected 0 read failures in 100-user buddy+reveal burst, got ${readFailures}`);
+  assert.equal(dareFailures, 0, `Expected 0 dare failures in 50-user send_dare burst, got ${dareFailures}`);
+
+  const { rows: [dareCount] } = await pool.query(`SELECT count(*)::int AS c FROM dares`);
+  assert.equal(dareCount.c, 50, 'Expected all 50 concurrent scale dares to persist');
+
   console.log('\n=== BENCHMARK RESULTS (700+ Participants, Local Postgres 16) ===');
   console.log(`700-user signup+approval setup: ${bulkMs.toFixed(1)} ms`);
   console.log(`generate_assignments(703):       ${genMs.toFixed(1)} ms`);
   console.log(`Admin pagination (25/page):     p50=${percentile(pageTimes, 50).toFixed(2)} ms, max=${percentile(pageTimes, 100).toFixed(2)} ms`);
   console.log(`100 concurrent buddy+reveal:    p50=${percentile(readTimes, 50).toFixed(2)} ms, p95=${percentile(readTimes, 95).toFixed(2)} ms, max=${percentile(readTimes, 100).toFixed(2)} ms, failures=${readFailures}`);
   console.log(`50 concurrent send_dare():      p50=${percentile(dareTimes, 50).toFixed(2)} ms, p95=${percentile(dareTimes, 95).toFixed(2)} ms, max=${percentile(dareTimes, 100).toFixed(2)} ms, failures=${dareFailures}`);
-  console.log('\nALL DATABASE SECURITY, RLS, CONCURRENCY & SCALE CHECKS PASSED!');
+  console.log('\nALL DATABASE SECURITY, UPGRADE, RLS, CONCURRENCY & SCALE CHECKS PASSED!');
 }
 
 main()
