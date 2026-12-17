@@ -5,6 +5,7 @@ import { useAuth } from '../lib/auth.jsx';
 import { fromISTInputValue, toISTInputValue } from '../lib/date';
 import { useQuery } from '../hooks/useQuery';
 import { ConfirmModal, Err } from '../components/UI.jsx';
+import { ProofPhotoViewer } from '../components/ProofPhoto.jsx';
 
 async function fetchCount(query) {
   const { count, error } = await query;
@@ -14,7 +15,7 @@ async function fetchCount(query) {
 
 function Overview() {
   const { data: counts, error, loading } = useQuery(async () => {
-    const [total, pending, dares, pendingDares, done] = await Promise.all([
+    const [total, pending, dares, pendingDares, done, storageRows] = await Promise.all([
       fetchCount(
         supabase.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'participant')
       ),
@@ -28,9 +29,12 @@ function Overview() {
       fetchCount(
         supabase.from('dares').select('id', { count: 'exact', head: true }).eq('status', 'completed')
       ),
+      rpc('storage_usage_summary').catch(() => null),
     ]);
-    return { total, pending, dares, pendingDares, done };
+    return { total, pending, dares, pendingDares, done, storage: storageRows?.[0] || null };
   }, []);
+
+  const usedMb = counts?.storage ? (counts.storage.total_bytes / (1024 * 1024)).toFixed(2) : null;
 
   return (
     <div className="space-y-3">
@@ -45,6 +49,12 @@ function Overview() {
             ['Total dares', counts.dares],
             ['Pending dare approvals', counts.pendingDares],
             ['Completed dares', counts.done],
+            ...(counts.storage
+              ? [
+                  ['Active proof photos', counts.storage.active_photos],
+                  ['Storage used (1 GB cap)', `${usedMb} MB`],
+                ]
+              : []),
           ].map(([label, val]) => (
             <div key={label} className="card">
               <div className="text-xs opacity-80">{label}</div>
@@ -374,6 +384,7 @@ function Dares() {
             {x.giver_name} → {x.receiver_name}
           </p>
           {x.response && <p className="bg-white/5 rounded p-2">Proof: {x.response}</p>}
+          {x.proof_path && <ProofPhotoViewer storagePath={x.proof_path} label="View Photo Proof" />}
 
           <div className="flex gap-2 flex-wrap">
             {x.status === 'pending_approval' && (
