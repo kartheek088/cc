@@ -414,6 +414,38 @@ async function main() {
   );
   assert.equal(deletedCnt.rows[0].cnt, 1);
 
+  // Per-participant quota enforcement (set max_photos_per_participant = 1 temporarily, verify 2nd dare rejects)
+  await pool.query(`UPDATE public.settings SET max_photos_per_participant = 1 WHERE id = 1`);
+  const quotaDareId = dareOk[2].value.rows[0].send_dare;
+  await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
+    c.query(`SELECT public.moderate_dare($1, 'delivered', 'ok')`, [quotaDareId])
+  );
+  await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.respond_dare($1, 'accept', '')`, [quotaDareId])
+  );
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'quota')`, [
+        quotaDareId,
+        `${photoReceiver}/${quotaDareId}/33333333-3333-4333-8333-333333333333.webp`,
+      ])
+    ),
+    /Photo upload quota reached/
+  );
+  await pool.query(`UPDATE public.settings SET max_photos_per_participant = 5 WHERE id = 1`);
+
+  // Expired dare rejects register_dare_proof
+  await pool.query(`UPDATE public.dares SET deadline = now() - interval '1 hour' WHERE id = $1`, [quotaDareId]);
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'exp')`, [
+        quotaDareId,
+        `${photoReceiver}/${quotaDareId}/44444444-4444-4444-8444-444444444444.webp`,
+      ])
+    ),
+    /deadline has elapsed/
+  );
+
   console.log('8. Running 700-participant scale & concurrency benchmark...');
   await pool.query(`TRUNCATE dares, assignments, notifications RESTART IDENTITY CASCADE`);
   const bulkStart = performance.now();
