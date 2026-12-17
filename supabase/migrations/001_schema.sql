@@ -54,7 +54,9 @@ create policy a_admin on announcements for all using(is_admin()) with check(is_a
 
 create function set_status(p_id uuid,p_status text) returns void language plpgsql security definer set search_path=public as $$
 begin if not is_admin() then raise exception 'forbidden'; end if;
+ if p_status not in('pending','approved','rejected','suspended') then raise exception 'bad status'; end if;
  update profiles set status=p_status where id=p_id and role='participant';
+ if not found then raise exception 'Participant not found'; end if;
  insert into notifications(user_id,body) values(p_id,'Your account is now '||p_status); end $$;
 
 create function generate_assignments() returns int language plpgsql security definer set search_path=public as $$
@@ -67,11 +69,16 @@ declare ids uuid[]; n int; i int; begin
  insert into notifications(user_id,body) select unnest(ids),'Your Secret Buddy is ready!'; return n; end $$;
 
 create function my_buddy() returns table(full_name text,institution text,wishlist jsonb) language sql security definer set search_path=public as
-$$ select p.full_name,p.institution,p.wishlist from assignments a join profiles p on p.id=a.receiver_id where a.giver_id=auth.uid() $$;
+$$ select p.full_name,p.institution,p.wishlist from assignments a join profiles p on p.id=a.receiver_id
+ where a.giver_id=auth.uid() and exists(select 1 from profiles me where me.id=auth.uid() and me.status='approved') $$;
 
 create function my_giver() returns text language plpgsql security definer set search_path=public as $$
-declare r text; begin if not (select reveal_enabled from settings) then raise exception 'Reveal not open yet'; end if;
- select p.full_name into r from assignments a join profiles p on p.id=a.giver_id where a.receiver_id=auth.uid(); return r; end $$;
+declare r text; begin
+ if not exists(select 1 from profiles where id=auth.uid() and status='approved') then raise exception 'Not approved'; end if;
+ if not (select reveal_enabled from settings) then raise exception 'Reveal not open yet'; end if;
+ select p.full_name into r from assignments a join profiles p on p.id=a.giver_id where a.receiver_id=auth.uid();
+ if r is null then raise exception 'No Secret Santa assigned yet'; end if;
+ return r; end $$;
 
 create function send_dare(p_title text,p_desc text,p_cat text,p_diff text) returns uuid language plpgsql security definer set search_path=public as $$
 declare s settings; rcv uuid; new_id uuid; begin
@@ -89,10 +96,14 @@ $$ update dares set status='withdrawn' where id=p_id and giver_id=auth.uid() and
 
 create function my_received_dares() returns table(id uuid,title text,description text,category text,difficulty text,deadline timestamptz,status text,response text)
 language sql security definer set search_path=public as
-$$ select id,title,description,category,difficulty,deadline,status,response from dares where receiver_id=auth.uid() and status in('delivered','accepted','declined','submitted','completed','changes_requested','expired') order by created_at desc $$;
+$$ select id,title,description,category,difficulty,deadline,status,response from dares
+ where receiver_id=auth.uid() and status in('delivered','accepted','declined','submitted','completed','changes_requested','expired')
+  and exists(select 1 from profiles me where me.id=auth.uid() and me.status='approved')
+ order by created_at desc $$;
 
 create function respond_dare(p_id uuid,p_action text,p_text text) returns void language plpgsql security definer set search_path=public as $$
 declare ns text; begin
+ if not exists(select 1 from profiles where id=auth.uid() and status='approved') then raise exception 'Not approved'; end if;
  ns:=case p_action when 'accept' then 'accepted' when 'decline' then 'declined' when 'submit' then 'submitted' end;
  if ns is null then raise exception 'bad action'; end if;
  update dares set status=ns,response=left(p_text,1000) where id=p_id and receiver_id=auth.uid()
@@ -105,7 +116,11 @@ create function moderate_dare(p_id uuid,p_status text,p_note text) returns void 
 declare d dares; begin
  if not is_staff() then raise exception 'forbidden'; end if;
  if p_status not in('delivered','rejected','changes_requested','completed') then raise exception 'bad status'; end if;
- update dares set status=p_status where id=p_id returning * into d;
+ update dares set status=p_status where id=p_id
+  and ((p_status in('delivered','rejected') and status='pending_approval')
+   or (p_status in('completed','changes_requested') and status='submitted'))
+  returning * into d;
+ if not found then raise exception 'Invalid dare or status transition'; end if;
  insert into dare_history(dare_id,actor,action,note) values(p_id,auth.uid(),p_status,p_note);
  if p_status='delivered' then insert into notifications(user_id,body) values(d.receiver_id,'You have a new dare!'); end if;
  insert into notifications(user_id,body) values(d.giver_id,'Your dare was marked '||p_status); end $$;
